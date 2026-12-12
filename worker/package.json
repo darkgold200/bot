@@ -1,0 +1,17 @@
+{
+  "name": "tg-voice-digest-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync-code": "node scripts/sync-code.mjs",
+    "predeploy": "node scripts/sync-code.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail",
+    "test": "node test/smoke.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

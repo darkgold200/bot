@@ -1,0 +1,3 @@
+# Для локальной разработки Worker (npx wrangler dev). В git не коммитить.
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=
