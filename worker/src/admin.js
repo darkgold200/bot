@@ -577,7 +577,7 @@ code { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; color:#c9d
         <tr><td>Запросы Worker</td><td class="num">${formatNumber(workers24.requests)}</td><td class="num">${formatNumber(workers7.requests)}</td></tr>
         <tr><td>Ошибки</td><td class="num">${formatNumber(workers24.errors)}</td><td class="num">${formatNumber(workers7.errors)}</td></tr>
         <tr><td>Subrequests</td><td class="num">${formatNumber(workers24.subrequests)}</td><td class="num">${formatNumber(workers7.subrequests)}</td></tr>
-        <tr><td>CPU p50 / p99</td><td class="num">${workers24.p50 ? workers24.p50.toFixed(1) + " / " + workers24.p99.toFixed(1) + " мс" : "—"}</td><td class="num">${workers7.p50 ? workers7.p50.toFixed(1) + " / " + workers7.p99.toFixed(1) + " мс" : "—"}</td></tr>
+        <tr><td>CPU p50 / p99</td><td class="num">${workers24.p50 ? (workers24.p50 / 1000).toFixed(1) + " / " + (workers24.p99 / 1000).toFixed(1) + " мс" : "—"}</td><td class="num">${workers7.p50 ? (workers7.p50 / 1000).toFixed(1) + " / " + (workers7.p99 / 1000).toFixed(1) + " мс" : "—"}</td></tr>
         <tr><td>Нейроны AI</td><td class="num">${formatNumber(aiToday.neurons)}</td><td class="num">${formatNumber(ai7.neurons)}</td></tr>
         <tr><td>Аудио распознано</td><td class="num">${formatMinutes(aiToday.audioSeconds)}</td><td class="num">${formatMinutes(ai7.audioSeconds)}</td></tr>
         <tr><td>Токены LLM (вход / выход)</td><td class="num">—</td><td class="num">${formatNumber(ai7.inputTokens)} / ${formatNumber(ai7.outputTokens)}</td></tr>
