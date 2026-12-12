@@ -61,5 +61,13 @@ SEND_ACK = "1"
 # Сколько секунд хранить расшифровку в кэше (7 дней).
 CACHE_TTL_SEC = "604800"
 
+# Лимит сайта: минут на одного посетителя в сутки (по cookie).
+WEB_DAILY_MINUTES = "15"
+
+# Cloudflare-аналитика в админке (/admin).
+WORKER_NAME = "tg-voice-digest"
+CLOUDFLARE_ACCOUNT_ID = "430018b4083f4687cc479c13259bbe9c"
+KV_NAMESPACE_ID = "5b6c086c7fd44455a5579511d8a3ee4c"
+
 [observability]
 enabled = true

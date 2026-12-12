@@ -1,17 +1,16 @@
-# Telegram Voice → Text
+# Голос → главное: бот, сайт и админка
 
-Бот для Telegram: принимает голосовое сообщение или аудиофайл и присылает **главное из сказанного** — короткий список ключевых мыслей. При желании можно переключить на полный текст или на «главное + полный текст». Работает на **Cloudflare Workers** и **Workers AI** (Whisper large-v3-turbo + Llama 3.1 8B). Без зависимостей, на чистом ESM.
+Голосовое сообщение или аудиофайл превращается в **главное из сказанного** — короткий список ключевых мыслей. Есть три входа: **Telegram-бот**, **сайт** с загрузкой и записью с микрофона, и **админ-панель** с расходом лимитов и метриками Cloudflare. Работает на **Cloudflare Workers** и **Workers AI** (Whisper large-v3-turbo + Llama 3.1 8B). Без зависимостей, на чистом ESM.
 
 ```
-Telegram
+Telegram / сайт
    │  voice / audio
    ▼
-POST /webhook  (проверка secret_token)
+POST /webhook  или  POST /api/transcribe
    │
-   ├─ getFile → скачивание (до 20 МБ)
    ├─ Whisper: @cf/openai/whisper-large-v3-turbo  → расшифровка
    ├─ Llama 3.1 8B: выделение главного из текста
-   └─ sendMessage → пункты в чат
+   └─ ответ в чат / JSON на сайт
 ```
 
 Ответ Telegram отдаётся сразу, расшифровка и выделение главного выполняются в `ctx.waitUntil()`.
@@ -19,14 +18,17 @@ POST /webhook  (проверка secret_token)
 ```
 tg-voice-digest/
 ├─ worker/
-│  ├─ src/index.js                    # вебхук, Telegram API, Whisper, LLM, KV
+│  ├─ src/index.js                    # вебхук, Telegram API, API сайта, роутинг
+│  ├─ src/site.js                     # публичный сайт (HTML + JS)
+│  ├─ src/admin.js                    # админка и GraphQL-аналитика Cloudflare
 │  ├─ src/bot-code.generated.js       # исходник для страницы /code (генерируется)
 │  ├─ scripts/sync-code.mjs           # пересборка исходника перед деплоем
 │  ├─ test/smoke.mjs                  # тесты без сети (подмена fetch и AI)
 │  ├─ wrangler.toml                   # binding AI, KV, переменные
+│  ├─ setup-cf-analytics.ps1/.cmd     # подключение токена аналитики
 │  ├─ package.json
 │  └─ .dev.vars.example               # секреты для локальной разработки
-├─ bot-code.js                        # весь код одним файлом (для презентации)
+├─ bot-code.js                        # код воркера одним файлом (для презентации)
 ├─ qr-code.png, qr-poster.png         # QR на страницу с кодом
 ├─ .gitignore
 └─ README.md
@@ -252,6 +254,114 @@ QR ведёт на `https://tg-voice-digest.darkgold200.workers.dev/code`.
 
 ---
 
+## Сайт
+
+Открыт всем: `https://tg-voice-digest.darkgold200.workers.dev`
+
+- загрузка файла или запись с микрофона прямо в браузере;
+- три формата ответа: главное, главное + текст, только текст;
+- копирование и скачивание результата, счётчик оставшихся минут;
+- аудио не сохраняется: обработали и забыли.
+
+Лимит — `WEB_DAILY_MINUTES` минут в сутки на посетителя (cookie). Дополнительно действует общий лимит `GLOBAL_DAILY_MINUTES` — он общий для бота и сайта.
+
+API сайта:
+
+```http
+POST /api/transcribe        multipart/form-data
+  file      — аудио (до 20 МБ)
+  mode      — summary | both | full
+  duration  — длительность в секундах (необязательно)
+  language  — ru | en | uk | auto (необязательно)
+
+GET /api/me                 остаток лимита для текущего браузера
+```
+
+Ответ: `{ ok, text, summary, language, duration, remainingSec, cached }`.
+
+---
+
+## Админ-панель
+
+`https://tg-voice-digest.darkgold200.workers.dev/admin`
+
+Вход по паролю `ADMIN_PASSWORD` (секрет Cloudflare, хранится также в `worker/.admin-password`). Пароль сгенерирован случайно; сменить:
+
+```powershell
+cd worker
+node node_modules\wrangler\bin\wrangler.js secret put ADMIN_PASSWORD
+```
+
+Что показывает:
+
+| Блок | Данные |
+| --- | --- |
+| Общий лимит | сколько минут осталось на сегодня, сколько израсходовано |
+| Worker 24 ч | запросы, ошибки, subrequests, CPU p50/p99 |
+| Workers AI | нейроны за сегодня и за 7 дней, аудио-секунды, токены LLM |
+| KV | чтения, записи, list |
+| Пользователи | Telegram и посетители сайта: расход сегодня, остаток, всего, режим, язык, словарь |
+
+### Подключить аналитику Cloudflare
+
+Нужен токен только на чтение: **My Profile → API Tokens → Create Token → Custom token**, право `Account · Account Analytics · Read` (Account Resources — ваш аккаунт). Затем:
+
+```powershell
+worker\setup-cf-analytics.cmd
+```
+
+Скрипт проверит токен и сохранит его как секрет `CLOUDFLARE_API_TOKEN`. Без токена админка работает, но показывает только данные из KV.
+
+Данные Cloudflare агрегируются с задержкой в несколько минут. Бесплатный тариф Workers AI — 10 000 нейронов в сутки; прогресс-бар в админке считается от этой цифры.
+
+---
+
+## Бот в MAX (план)
+
+MAX ([max.ru](https://max.ru)) — российский мессенджер с собственным Bot API. Логика та же, что у Telegram, поэтому бот делается адаптером к существующему коду.
+
+**Что понадобится**
+
+1. Создать бота: [business.max.ru/self](https://business.max.ru/self) → **Чат-боты** → создать → **⋮ → Настройки** → скопировать токен. Либо мини-приложение «MAX для бизнеса» и команда **Получить токен**.
+2. Сохранить токен как секрет воркера: `MAX_BOT_TOKEN`.
+3. Подписаться на события (из сети Cloudflare, как `/admin/setup` для Telegram):
+
+```http
+POST https://platform-api2.max.ru/subscriptions
+Authorization: <MAX_BOT_TOKEN>
+Content-Type: application/json
+
+{
+  "url": "https://tg-voice-digest.darkgold200.workers.dev/max/webhook",
+  "update_types": ["message_created", "message_callback", "bot_started"],
+  "secret": "<MAX_WEBHOOK_SECRET>"
+}
+```
+
+MAX присылает `POST` на `/max/webhook` с заголовком `X-Max-Bot-Api-Secret`. Отвечать нужно `200 OK` за 30 секунд, поэтому расшифровка тоже уходит в `waitUntil`.
+
+**Что добавить в воркер**
+
+| Часть | Детали |
+| --- | --- |
+| `POST /max/webhook` | проверка `X-Max-Bot-Api-Secret`, разбор `Update` (`update_type`, `message`) |
+| Скачивание аудио | вложения сообщения типа `audio` содержат URL — скачать и передать в `transcribe()` |
+| Ответ | `POST https://platform-api2.max.ru/messages?chat_id=…` с заголовком `Authorization` |
+| Команды | `PATCH /me/commands` — та же логика, что `setMyCommands` в Telegram |
+| Лимиты | переиспользовать `quota:<user_id>:<date>` и `budget:<date>` |
+| Кнопки | `message_callback` + `POST /answers` вместо `answerCallbackQuery` |
+
+**Подводные камни**
+
+- MAX требует HTTPS на порту 443 и доверенный сертификат; самоподписанные не принимаются.
+- В документации просят добавить сертификат Минцифры в доверенные — для Cloudflare это может стать проблемой: исходящий `fetch` к `platform-api2.max.ru` должен проходить TLS-проверку. Проверить это можно только после получения токена.
+- Передача токена через query-параметры больше не поддерживается — только заголовок `Authorization`.
+- Один webhook нельзя подключить к нескольким ботам.
+
+Реализация начинается после того, как появится токен: структура кода уже готова — `transcribe()`, `summarizeText()`, квоты и KV не зависят от мессенджера.
+
+---
+
 ## Команды бота
 
 Все команды видны в меню: кнопка **Menu** или **«/»** слева от поля ввода.
@@ -299,6 +409,9 @@ QR ведёт на `https://tg-voice-digest.darkgold200.workers.dev/code`.
 | `GLOBAL_DAILY_MINUTES` | `200` | общий лимит бота в сутки |
 | `SEND_ACK` | `1` | присылать «🎧 Слушаю и выделяю главное…» |
 | `CACHE_TTL_SEC` | `604800` | сколько хранить кэш расшифровок и главного (7 дней) |
+| `WEB_DAILY_MINUTES` | `15` | лимит сайта на посетителя в сутки (`0` — без лимита) |
+| `CLOUDFLARE_ACCOUNT_ID` | — | аккаунт для аналитики в админке |
+| `KV_NAMESPACE_ID` | — | namespace KV для метрик в админке |
 
 После изменения переменных:
 
@@ -312,6 +425,8 @@ npm run deploy
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | BotFather |
 | `TELEGRAM_WEBHOOK_SECRET` | придумать самому, передать в `setWebhook` |
+| `ADMIN_PASSWORD` | пароль админки (сгенерирован, лежит в `worker/.admin-password`) |
+| `CLOUDFLARE_API_TOKEN` | токен `Account Analytics: Read` для админки |
 
 ---
 

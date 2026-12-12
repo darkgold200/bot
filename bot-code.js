@@ -23,6 +23,8 @@
  */
 
 import botCode from "./bot-code.generated.js";
+import { sitePage } from "./site.js";
+import { adminPage, loadAdminData, loginPage } from "./admin.js";
 
 const TELEGRAM_API = "https://api.telegram.org";
 const DEFAULT_WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
@@ -46,6 +48,10 @@ const BOT_COMMANDS = [
   { command: "id", description: "Мой user_id и chat_id" },
 ];
 const COMMANDS_VERSION = "v1";
+
+const VISITOR_COOKIE = "vid";
+const ADMIN_COOKIE = "adm";
+const WEB_MAX_BYTES = 20 * 1024 * 1024;
 
 // Защита от повторной настройки в одном изоляте.
 let botConfigured = false;
@@ -124,6 +130,58 @@ function safeEqual(left, right) {
     diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
   }
   return diff === 0;
+}
+
+function getCookie(request, name) {
+  const header = request.headers.get("Cookie") || "";
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) continue;
+    if (trimmed.slice(0, eq) === name) return trimmed.slice(eq + 1);
+  }
+  return "";
+}
+
+function appendCookie(headers, name, value, options = {}) {
+  const parts = [
+    `${name}=${value}`,
+    `Path=${options.path || "/"}`,
+    "HttpOnly",
+    "Secure",
+    `SameSite=${options.sameSite || "Lax"}`,
+  ];
+  if (options.maxAge != null) parts.push(`Max-Age=${Math.max(0, Math.round(options.maxAge))}`);
+  headers.append("Set-Cookie", parts.join("; "));
+}
+
+function randomHex(bytes = 16) {
+  const buffer = crypto.getRandomValues(new Uint8Array(bytes));
+  return Array.from(buffer, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256Hex(buffer) {
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(String(secret)),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return Array.from(new Uint8Array(signature), (value) => value.toString(16).padStart(2, "0")).join(
+    "",
+  );
+}
+
+function visitorFrom(request) {
+  const value = getCookie(request, VISITOR_COOKIE);
+  return /^[a-f0-9]{32}$/.test(value) ? value : "";
 }
 
 function extOf(name) {
@@ -1083,6 +1141,302 @@ async function handleAudio(env, message, audio) {
   }
 }
 
+// ---------- Сайт и API ----------
+
+function jsonResponse(body, status = 200, extra = new Headers()) {
+  const headers = extra instanceof Headers ? extra : new Headers(extra);
+  headers.set("content-type", "application/json; charset=utf-8");
+  headers.set("cache-control", "no-store");
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function htmlResponse(body, status = 200, extra = new Headers()) {
+  const headers = extra instanceof Headers ? extra : new Headers(extra);
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set("cache-control", "no-store");
+  return new Response(body, { status, headers });
+}
+
+async function webLimits(env, vid) {
+  const date = todayKey();
+  const used = Number(await kvGet(env, `web:quota:${vid}:${date}`)) || 0;
+  const webLimit = Math.max(0, Number(env.WEB_DAILY_MINUTES || 15)) * 60;
+  const globalLimit = Math.max(0, Number(env.GLOBAL_DAILY_MINUTES || 0)) * 60;
+  const globalUsed = await getGlobalSeconds(env, date);
+  let remaining = null;
+  if (webLimit > 0) remaining = webLimit - used;
+  if (globalLimit > 0) {
+    const globalLeft = globalLimit - globalUsed;
+    remaining = remaining == null ? globalLeft : Math.min(remaining, globalLeft);
+  }
+  return {
+    used,
+    webLimit,
+    globalLimit,
+    globalUsed,
+    remaining: remaining == null ? null : Math.max(0, Math.round(remaining)),
+  };
+}
+
+function handleSitePage(request, env) {
+  const headers = new Headers();
+  if (!visitorFrom(request)) {
+    appendCookie(headers, VISITOR_COOKIE, randomHex(), { maxAge: 365 * 24 * 60 * 60 });
+  }
+  return htmlResponse(sitePage(env), 200, headers);
+}
+
+async function handleApiMe(request, env) {
+  const headers = new Headers();
+  let vid = visitorFrom(request);
+  if (!vid) {
+    vid = randomHex();
+    appendCookie(headers, VISITOR_COOKIE, vid, { maxAge: 365 * 24 * 60 * 60 });
+  }
+  const limits = await webLimits(env, vid);
+  return jsonResponse(
+    {
+      ok: true,
+      remainingSec: limits.remaining,
+      limitSec: limits.webLimit,
+      usedSec: limits.used,
+      unlimited: limits.remaining == null,
+    },
+    200,
+    headers,
+  );
+}
+
+async function handleTranscribe(request, env) {
+  const headers = new Headers();
+  let vid = visitorFrom(request);
+  if (!vid) {
+    vid = randomHex();
+    appendCookie(headers, VISITOR_COOKIE, vid, { maxAge: 365 * 24 * 60 * 60 });
+  }
+
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return jsonResponse({ ok: false, error: "Не удалось прочитать файл." }, 400, headers);
+  }
+
+  const file = form.get("file");
+  if (!file || typeof file === "string" || !file.size) {
+    return jsonResponse({ ok: false, error: "Файл не выбран." }, 400, headers);
+  }
+
+  const mime = String(file.type || mimeFromName(file.name) || "audio/mpeg");
+  if (!mime.startsWith("audio/") && !mimeFromName(file.name)) {
+    return jsonResponse(
+      { ok: false, error: "Нужен аудиофайл: mp3, m4a, ogg, wav, flac." },
+      415,
+      headers,
+    );
+  }
+  if (file.size > WEB_MAX_BYTES) {
+    return jsonResponse(
+      { ok: false, error: `Файл больше ${Math.round(WEB_MAX_BYTES / 1024 / 1024)} МБ.` },
+      413,
+      headers,
+    );
+  }
+
+  const maxDuration = Math.max(30, Number(env.MAX_DURATION_SEC || 480));
+  const requested = Number(form.get("duration"));
+  const estimate =
+    Number.isFinite(requested) && requested > 0 && requested <= maxDuration * 2
+      ? Math.round(requested)
+      : estimateSeconds({ size: file.size, mime });
+  if (estimate > maxDuration) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: `Запись длиннее ${Math.round(maxDuration / 60)} мин. Пришлите более короткий фрагмент.`,
+      },
+      413,
+      headers,
+    );
+  }
+
+  const mode = normalizeMode(form.get("mode")) || "summary";
+  const language = normalizeLanguage(form.get("language")) || normalizeLanguage(env.DEFAULT_LANGUAGE) || "ru";
+
+  try {
+    const buffer = await file.arrayBuffer();
+    const prompt = buildInitialPrompt(env, language, "");
+    const cacheTtl = Math.max(60, Number(env.CACHE_TTL_SEC || DEFAULT_CACHE_TTL));
+    const cacheKey = `tr:web:${await sha256Hex(buffer)}:${language}:${hashText(prompt)}`;
+    const cached = await kvGetJson(env, cacheKey);
+    if (cached?.text && (mode === "full" || cached.summary)) {
+      const limits = await webLimits(env, vid);
+      return jsonResponse(
+        {
+          ok: true,
+          text: cached.text,
+          summary: cached.summary || "",
+          language: cached.language || language,
+          duration: cached.duration || estimate,
+          remainingSec: limits.remaining,
+          cached: true,
+        },
+        200,
+        headers,
+      );
+    }
+
+    const limits = await webLimits(env, vid);
+    if (limits.webLimit > 0 && limits.used + estimate > limits.webLimit) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: `На сегодня лимит исчерпан: ${formatMinutes(limits.used)} из ${formatMinutes(limits.webLimit)}. Сброс в 00:00 UTC.`,
+          remainingSec: 0,
+        },
+        429,
+        headers,
+      );
+    }
+    if (limits.globalLimit > 0 && limits.globalUsed + estimate > limits.globalLimit) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Общий дневной лимит сервиса исчерпан. Попробуйте после 00:00 UTC.",
+          remainingSec: 0,
+        },
+        429,
+        headers,
+      );
+    }
+
+    const result = await transcribe(env, buffer, mime, language, "");
+    const seconds = Math.round(result.duration || estimate || 0);
+    if (!result.text) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Не разобрал речь: похоже, там тишина, шум или музыка. Попробуйте ещё раз.",
+        },
+        422,
+        headers,
+      );
+    }
+
+    let summary = "";
+    if (mode !== "full") {
+      try {
+        summary = (await summarizeText(env, result.text, "")) || "";
+      } catch (error) {
+        log("Сайт: не удалось выделить главное:", error);
+      }
+    }
+
+    if (seconds > 0) {
+      const date = todayKey();
+      await kvPut(env, `web:quota:${vid}:${date}`, String(limits.used + seconds), {
+        expirationTtl: ttlUntilMidnight(),
+      });
+      await addGlobalSeconds(env, date, seconds);
+      const stats = (await kvGetJson(env, `web:stats:${vid}`)) || { seconds: 0, count: 0 };
+      stats.seconds = (Number(stats.seconds) || 0) + seconds;
+      stats.count = (Number(stats.count) || 0) + 1;
+      stats.last = new Date().toISOString();
+      await kvPutJson(env, `web:stats:${vid}`, stats);
+    }
+
+    await kvPutJson(
+      env,
+      cacheKey,
+      {
+        text: result.text,
+        summary,
+        language: result.language || language,
+        duration: seconds,
+      },
+      cacheTtl,
+    );
+
+    const after = await webLimits(env, vid);
+    return jsonResponse(
+      {
+        ok: true,
+        text: result.text,
+        summary,
+        language: result.language || language,
+        duration: seconds,
+        remainingSec: after.remaining,
+        cached: false,
+      },
+      200,
+      headers,
+    );
+  } catch (error) {
+    log("Сайт: ошибка обработки:", error);
+    return jsonResponse({ ok: false, error: friendlyError(error) }, 500, headers);
+  }
+}
+
+// ---------- Админка ----------
+
+async function adminToken(env) {
+  if (!env.ADMIN_PASSWORD) return "";
+  return hmacHex(env.ADMIN_PASSWORD, "admin-v1");
+}
+
+async function isAdmin(request, env) {
+  if (!env.ADMIN_PASSWORD) return false;
+  const value = getCookie(request, ADMIN_COOKIE);
+  if (!value) return false;
+  return safeEqual(value, await adminToken(env));
+}
+
+async function handleAdminLogin(request, env) {
+  if (!env.ADMIN_PASSWORD) {
+    return htmlResponse(loginPage(env, "Пароль админки не задан."), 403);
+  }
+  let password = "";
+  try {
+    const form = await request.formData();
+    password = String(form.get("password") || "");
+  } catch {
+    password = "";
+  }
+  if (!safeEqual(password, String(env.ADMIN_PASSWORD))) {
+    return htmlResponse(loginPage(env, "Неверный пароль."), 401);
+  }
+  const headers = new Headers({ Location: "/admin" });
+  appendCookie(headers, ADMIN_COOKIE, await adminToken(env), {
+    path: "/admin",
+    sameSite: "Strict",
+    maxAge: 7 * 24 * 60 * 60,
+  });
+  return new Response(null, { status: 303, headers });
+}
+
+function handleAdminLogout() {
+  const headers = new Headers({ Location: "/admin" });
+  appendCookie(headers, ADMIN_COOKIE, "", {
+    path: "/admin",
+    sameSite: "Strict",
+    maxAge: 0,
+  });
+  return new Response(null, { status: 303, headers });
+}
+
+async function handleAdminPage(request, env) {
+  if (!(await isAdmin(request, env))) {
+    return htmlResponse(loginPage(env));
+  }
+  try {
+    const data = await loadAdminData(env);
+    return htmlResponse(adminPage(env, data));
+  } catch (error) {
+    log("Админка: ошибка:", error);
+    return htmlResponse(loginPage(env, `Не удалось загрузить данные: ${friendlyError(error)}`), 500);
+  }
+}
+
 // Нажатие кнопки в меню: выполняем ту же команду, что написана в callback_data.
 async function handleCallbackQuery(env, callback) {
   const chat = callback.message?.chat;
@@ -1187,12 +1541,14 @@ code { font: 13px/1.55 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono"
 </head>
 <body>
 <header>
-  <h1>Telegram Voice → Text</h1>
-  <p>Исходный код бота · ${lines} строк · ${kb} КБ · Cloudflare Workers</p>
+  <h1>Голос → главное · код воркера</h1>
+  <p>Исходный код воркера · ${lines} строк · ${kb} КБ · Cloudflare Workers</p>
   <nav>
     <a class="primary" href="/code.js" download="tg-voice-digest.js">Скачать .js</a>
     <button class="ghost" id="copy" type="button">Скопировать</button>
+    <a class="ghost" href="https://github.com/darkgold200/bot" target="_blank" rel="noopener">GitHub</a>
   </nav>
+  <p style="margin-top:12px;font-size:12.5px">Сайт и админка — в <code>src/site.js</code> и <code>src/admin.js</code> репозитория.</p>
 </header>
 <main><pre><code>${escapeHtml(text)}</code></pre></main>
 <script>
@@ -1216,16 +1572,43 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
+    if (request.method === "GET" && url.pathname === "/health") {
       return new Response(
         JSON.stringify({
           ok: true,
           bot: "tg-voice-digest",
+          site: true,
+          admin: Boolean(env.ADMIN_PASSWORD),
           ai: Boolean(env.AI),
           kv: Boolean(env.VOICE_KV),
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
+    }
+
+    if (request.method === "GET" && url.pathname === "/") {
+      return handleSitePage(request, env);
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/me") {
+      return handleApiMe(request, env);
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/transcribe") {
+      return handleTranscribe(request, env);
+    }
+
+    if (url.pathname === "/admin") {
+      if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
+      return handleAdminPage(request, env);
+    }
+
+    if (url.pathname === "/admin/login" && request.method === "POST") {
+      return handleAdminLogin(request, env);
+    }
+
+    if (url.pathname === "/admin/logout") {
+      return handleAdminLogout();
     }
 
     if (request.method === "GET" && url.pathname === "/code") {

@@ -112,6 +112,8 @@ const env = {
   GLOBAL_DAILY_MINUTES: "200",
   SEND_ACK: "1",
   CACHE_TTL_SEC: "604800",
+  WEB_DAILY_MINUTES: "15",
+  ADMIN_PASSWORD: "test-admin",
   VOICE_KV: new FakeKV(),
   AI: {
     async run(model, input) {
@@ -552,6 +554,118 @@ async function deliver(payload, environment = env, headers = {}) {
   assert.equal(body.ok, true);
   assert.ok(body.commands.some((item) => item.command === "mode"));
   console.log("[ok] /admin/menu защищён и обновляет меню");
+}
+
+// 20. Сайт: страница, cookie посетителя и лимит
+{
+  const page = await worker.fetch(new Request("https://bot.example/"), env, { waitUntil() {} });
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.ok(html.includes("Голос → главное"), "нет заголовка сайта");
+  assert.ok(html.includes("/api/transcribe"), "нет обращения к API");
+
+  const cookie = page.headers.get("set-cookie") || "";
+  assert.match(cookie, /vid=[a-f0-9]{32}/, "нет cookie посетителя");
+  console.log("[ok] сайт отдаёт страницу и cookie");
+}
+
+// 21. Сайт: расшифровка через API и расход лимита
+{
+  const vid = "a".repeat(32);
+  const form = new FormData();
+  form.append("file", new File([new Uint8Array([7, 7, 7, 7])], "voice.ogg", { type: "audio/ogg" }));
+  form.append("mode", "both");
+  form.append("duration", "12");
+
+  const response = await worker.fetch(
+    new Request("https://bot.example/api/transcribe", {
+      method: "POST",
+      headers: { Cookie: `vid=${vid}` },
+      body: form,
+    }),
+    env,
+    { waitUntil() {} },
+  );
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.ok, true);
+  assert.ok(body.text.includes("Привет"), "нет расшифровки");
+  assert.ok(body.summary.includes("•"), "нет главного");
+  assert.equal(body.duration, 12);
+  assert.equal(body.remainingSec, 15 * 60 - 12);
+  assert.equal(await env.VOICE_KV.get(`web:quota:${vid}:${new Date().toISOString().slice(0, 10)}`), "12");
+  console.log("[ok] сайт: расшифровка и расход лимита");
+}
+
+// 22. Сайт: исчерпанный лимит → 429
+{
+  const vid = "b".repeat(32);
+  const date = new Date().toISOString().slice(0, 10);
+  await env.VOICE_KV.put(`web:quota:${vid}:${date}`, String(15 * 60));
+
+  const form = new FormData();
+  form.append("file", new File([new Uint8Array([1, 2, 3])], "voice.mp3", { type: "audio/mpeg" }));
+  form.append("duration", "30");
+
+  const response = await worker.fetch(
+    new Request("https://bot.example/api/transcribe", {
+      method: "POST",
+      headers: { Cookie: `vid=${vid}` },
+      body: form,
+    }),
+    env,
+    { waitUntil() {} },
+  );
+  assert.equal(response.status, 429);
+  const body = await response.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.remainingSec, 0);
+  console.log("[ok] сайт: лимит исчерпан → 429");
+}
+
+// 23. Админка: пароль, cookie и панель
+{
+  const login = await worker.fetch(new Request("https://bot.example/admin"), env, {
+    waitUntil() {},
+  });
+  assert.equal(login.status, 200);
+  assert.ok((await login.text()).includes("Пароль"), "нет формы входа");
+
+  const bad = await worker.fetch(
+    new Request("https://bot.example/admin/login", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "password=wrong",
+    }),
+    env,
+    { waitUntil() {} },
+  );
+  assert.equal(bad.status, 401);
+
+  const good = await worker.fetch(
+    new Request("https://bot.example/admin/login", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "password=test-admin",
+    }),
+    env,
+    { waitUntil() {} },
+  );
+  assert.equal(good.status, 303);
+  const setCookie = good.headers.get("set-cookie") || "";
+  const match = setCookie.match(/adm=([a-f0-9]+)/);
+  assert.ok(match, "нет cookie админа");
+
+  const panel = await worker.fetch(
+    new Request("https://bot.example/admin", { headers: { Cookie: `adm=${match[1]}` } }),
+    env,
+    { waitUntil() {} },
+  );
+  assert.equal(panel.status, 200);
+  const html = await panel.text();
+  assert.ok(html.includes("Пользователи"), "нет таблицы пользователей");
+  assert.ok(html.includes("Общий лимит сегодня"), "нет общего лимита");
+  console.log("[ok] админка: вход и панель");
 }
 
 console.log("\nВсе проверки воркера пройдены.");
