@@ -1,3 +1,7 @@
 # Для локальной разработки Worker (npx wrangler dev). В git не коммитить.
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_WEBHOOK_SECRET=
+# Пароль админки (/admin) — для локальной проверки панели.
+ADMIN_PASSWORD=
+# Токен Account Analytics: Read — аналитика Cloudflare в админке (необязательно).
+CLOUDFLARE_API_TOKEN=
