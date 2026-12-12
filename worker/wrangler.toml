@@ -16,6 +16,8 @@ id = "5b6c086c7fd44455a5579511d8a3ee4c"
 [vars]
 WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo"
 DEFAULT_LANGUAGE = "ru"
+# Публичный адрес воркера: нужен для автонастройки вебхука (callback-кнопки меню).
+PUBLIC_ORIGIN = "https://tg-voice-digest.darkgold200.workers.dev"
 
 # Подсказка для Whisper: язык, пунктуация, правильные имена и термины.
 # Применяется только при language = "ru".

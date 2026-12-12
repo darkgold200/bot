@@ -34,6 +34,22 @@ const BOT_API_FILE_LIMIT = 20 * 1024 * 1024;
 const DEFAULT_CACHE_TTL = 7 * 24 * 60 * 60;
 const DEDUPE_TTL = 24 * 60 * 60;
 
+// Меню бота: кнопка «/» и кнопка Menu возле поля ввода.
+// Регистрируется через setMyCommands (см. ensureBotConfig).
+const BOT_COMMANDS = [
+  { command: "start", description: "Запустить бота и открыть меню" },
+  { command: "help", description: "Все команды и справка" },
+  { command: "mode", description: "Формат ответа: главное, текст или всё" },
+  { command: "terms", description: "Словарь имён и терминов" },
+  { command: "lang", description: "Язык распознавания" },
+  { command: "stats", description: "Статистика за сегодня" },
+  { command: "id", description: "Мой user_id и chat_id" },
+];
+const COMMANDS_VERSION = "v1";
+
+// Защита от повторной настройки в одном изоляте.
+let botConfigured = false;
+
 const AUDIO_EXT_MIME = {
   ".ogg": "audio/ogg",
   ".oga": "audio/ogg",
@@ -480,7 +496,10 @@ function helpText(env) {
     "/terms — словарь имён и терминов",
     "/lang — язык распознавания",
     "/stats — расход за сегодня",
+    "/id — ваш user_id и chat_id",
     "/help — эта справка",
+    "",
+    "Меню со всеми командами — кнопка <b>«/»</b> или <b>Menu</b> у поля ввода.",
   ].join("\n");
 }
 
@@ -510,6 +529,54 @@ async function statsText(env, userId) {
   return lines.join("\n");
 }
 
+// Кнопки под справкой: дублируют команды, чтобы всё было видно сразу.
+function menuKeyboard() {
+  return {
+    inline_keyboard: [
+      [
+        { text: "📝 Формат ответа", callback_data: "/mode" },
+        { text: "🌍 Язык", callback_data: "/lang" },
+      ],
+      [
+        { text: "🗣 Словарь", callback_data: "/terms" },
+        { text: "📊 Статистика", callback_data: "/stats" },
+      ],
+      [
+        { text: "🆔 Мой ID", callback_data: "/id" },
+        { text: "❓ Справка", callback_data: "/help" },
+      ],
+    ],
+  };
+}
+
+// Регистрирует меню команд и обновляет список типов обновлений вебхука.
+// Вызывается лениво из вебхука, чтобы всё настроилось само после деплоя.
+async function ensureBotConfig(env) {
+  if (botConfigured) return;
+  const key = `meta:config:${COMMANDS_VERSION}`;
+  if (env.VOICE_KV && (await env.VOICE_KV.get(key))) {
+    botConfigured = true;
+    return;
+  }
+  try {
+    await tgCall(env, "setMyCommands", { commands: BOT_COMMANDS });
+    if (env.PUBLIC_ORIGIN && env.TELEGRAM_WEBHOOK_SECRET) {
+      await tgCall(env, "setWebhook", {
+        url: `${String(env.PUBLIC_ORIGIN).replace(/\/+$/, "")}/webhook`,
+        secret_token: env.TELEGRAM_WEBHOOK_SECRET,
+        allowed_updates: ["message", "callback_query"],
+        drop_pending_updates: false,
+      });
+    }
+    if (env.VOICE_KV) {
+      await env.VOICE_KV.put(key, "1", { expirationTtl: 30 * 24 * 60 * 60 });
+    }
+    botConfigured = true;
+  } catch (error) {
+    log("ensureBotConfig:", error);
+  }
+}
+
 async function handleCommand(env, message, rawText) {
   const chatId = message.chat.id;
   const userId = message.from.id;
@@ -519,7 +586,7 @@ async function handleCommand(env, message, rawText) {
   const args = parts.slice(1);
 
   if (command === "/start" || command === "/help") {
-    await sendHtml(env, chatId, helpText(env), extra);
+    await sendHtml(env, chatId, helpText(env), { ...extra, reply_markup: menuKeyboard() });
     return;
   }
 
@@ -1016,15 +1083,44 @@ async function handleAudio(env, message, audio) {
   }
 }
 
+// Нажатие кнопки в меню: выполняем ту же команду, что написана в callback_data.
+async function handleCallbackQuery(env, callback) {
+  const chat = callback.message?.chat;
+  if (!chat?.id) return;
+
+  await tgCall(env, "answerCallbackQuery", { callback_query_id: callback.id }).catch((error) =>
+    log("answerCallbackQuery:", error),
+  );
+
+  const data = String(callback.data || "").trim();
+  if (!data.startsWith("/")) return;
+
+  await handleCommand(
+    env,
+    { chat, from: callback.from, message_id: callback.message?.message_id },
+    data,
+  );
+}
+
 async function processUpdate(env, update) {
   if (!update || typeof update !== "object") return;
+  if (await alreadyProcessed(env, update.update_id)) return;
+
+  // Меню и вебхук должны быть настроены до первого ответа пользователю.
+  await ensureBotConfig(env);
+
+  const callback = update.callback_query;
+  if (callback) {
+    await handleCallbackQuery(env, callback);
+    return;
+  }
+
   const message = update.message;
   if (!message) return;
 
   const from = message.from;
   if (!from || from.is_bot) return;
   if (!message.chat?.id) return;
-  if (await alreadyProcessed(env, update.update_id)) return;
 
   const text = typeof message.text === "string" ? message.text.trim() : "";
   if (text.startsWith("/")) {
@@ -1149,6 +1245,31 @@ export default {
       });
     }
 
+    // Служебный эндпоинт: только регистрирует меню команд (без переустановки вебхука).
+    if (url.pathname === "/admin/menu") {
+      if (request.method !== "POST") {
+        return new Response("Method not allowed", { status: 405 });
+      }
+      const adminSecret = request.headers.get("X-Admin-Secret") || "";
+      if (!env.TELEGRAM_WEBHOOK_SECRET || !safeEqual(adminSecret, env.TELEGRAM_WEBHOOK_SECRET)) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      try {
+        await tgCall(env, "setMyCommands", { commands: BOT_COMMANDS });
+        const info = await tgCall(env, "getMyCommands", {});
+        botConfigured = true;
+        return new Response(
+          JSON.stringify({ ok: true, commands: info.result || BOT_COMMANDS }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      } catch (error) {
+        return new Response(
+          JSON.stringify({ ok: false, error: String(error?.message || error) }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        );
+      }
+    }
+
     // Служебный эндпоинт: вызывает getMe и setWebhook из сети Cloudflare.
     // Нужен, когда с машины разработчика api.telegram.org недоступен.
     // Защищён тем же секретом, что и вебхук.
@@ -1165,9 +1286,11 @@ export default {
         await tgCall(env, "setWebhook", {
           url: `${url.origin}/webhook`,
           secret_token: env.TELEGRAM_WEBHOOK_SECRET,
-          allowed_updates: ["message"],
+          allowed_updates: ["message", "callback_query"],
           drop_pending_updates: true,
         });
+        await tgCall(env, "setMyCommands", { commands: BOT_COMMANDS });
+        botConfigured = true;
         const info = await tgCall(env, "getWebhookInfo", {});
         const bot = me.result || {};
         return new Response(
@@ -1175,6 +1298,7 @@ export default {
             ok: true,
             bot: { id: bot.id, username: bot.username, name: bot.first_name },
             webhook: info.result || null,
+            commands: BOT_COMMANDS,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );

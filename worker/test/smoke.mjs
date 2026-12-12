@@ -31,6 +31,8 @@ const sent = [];
 const deleted = [];
 const aiCalls = [];
 const summaryCalls = [];
+const commandCalls = [];
+const callbacksAnswered = [];
 let messageId = 100;
 
 function jsonResponse(payload, status = 200) {
@@ -71,6 +73,21 @@ globalThis.fetch = async (input, init = {}) => {
 
   if (url.includes("/deleteMessage")) {
     deleted.push(JSON.parse(init.body));
+    return jsonResponse({ ok: true, result: true });
+  }
+
+  if (url.includes("/setMyCommands")) {
+    commandCalls.push(JSON.parse(init.body));
+    return jsonResponse({ ok: true, result: true });
+  }
+
+  if (url.includes("/getMyCommands")) {
+    const last = commandCalls[commandCalls.length - 1];
+    return jsonResponse({ ok: true, result: last ? last.commands : [] });
+  }
+
+  if (url.includes("/answerCallbackQuery")) {
+    callbacksAnswered.push(JSON.parse(init.body));
     return jsonResponse({ ok: true, result: true });
   }
 
@@ -134,6 +151,25 @@ function makeUpdate(message = {}) {
         file_size: 1024,
       },
       ...message,
+    },
+  };
+}
+
+function makeCallback(data) {
+  updateId += 1;
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: `cq-${updateId}`,
+      from: { id: 42, is_bot: false, first_name: "Тест" },
+      message: {
+        message_id: 500,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private" },
+        text: "Меню",
+      },
+      chat_instance: "test-instance",
+      data,
     },
   };
 }
@@ -457,6 +493,65 @@ async function deliver(payload, environment = env, headers = {}) {
   );
   env.AI.run = originalRun;
   console.log("[ok] длинный текст режется на части");
+}
+
+// 17. Меню команд зарегистрировано в Telegram, /start показывает кнопки
+{
+  assert.ok(commandCalls.length >= 1, "setMyCommands не вызывался");
+  const names = (commandCalls[commandCalls.length - 1].commands || []).map((item) => item.command);
+  for (const expected of ["start", "help", "mode", "terms", "lang", "stats", "id"]) {
+    assert.ok(names.includes(expected), `в меню нет команды /${expected}`);
+  }
+
+  sent.length = 0;
+  await deliver(makeUpdate({ voice: undefined, text: "/start" }));
+  const menu = sent[sent.length - 1];
+  assert.ok(menu.reply_markup?.inline_keyboard?.length, "под справкой нет кнопок меню");
+  const data = menu.reply_markup.inline_keyboard.flat().map((button) => button.callback_data);
+  for (const expected of ["/mode", "/terms", "/lang", "/stats", "/id"]) {
+    assert.ok(data.includes(expected), `нет кнопки ${expected}`);
+  }
+  console.log("[ok] меню команд и кнопки /start");
+}
+
+// 18. Нажатие кнопки меню выполняет команду
+{
+  callbacksAnswered.length = 0;
+  sent.length = 0;
+  await deliver(makeCallback("/stats"));
+
+  assert.equal(callbacksAnswered.length, 1, "answerCallbackQuery не вызван");
+  assert.ok(callbacksAnswered[0].callback_query_id, "нет callback_query_id");
+  assert.ok(
+    sent.some((item) => item.text.includes("Статистика")),
+    "кнопка /stats не показала статистику",
+  );
+  console.log("[ok] кнопки меню выполняют команды");
+}
+
+// 19. /admin/menu защищён секретом и обновляет меню
+{
+  const guarded = { ...env, TELEGRAM_WEBHOOK_SECRET: "test-secret" };
+  const denied = await worker.fetch(
+    new Request("https://bot.example/admin/menu", { method: "POST" }),
+    guarded,
+    { waitUntil() {} },
+  );
+  assert.equal(denied.status, 403);
+
+  const ok = await worker.fetch(
+    new Request("https://bot.example/admin/menu", {
+      method: "POST",
+      headers: { "X-Admin-Secret": "test-secret" },
+    }),
+    guarded,
+    { waitUntil() {} },
+  );
+  assert.equal(ok.status, 200);
+  const body = await ok.json();
+  assert.equal(body.ok, true);
+  assert.ok(body.commands.some((item) => item.command === "mode"));
+  console.log("[ok] /admin/menu защищён и обновляет меню");
 }
 
 console.log("\nВсе проверки воркера пройдены.");
